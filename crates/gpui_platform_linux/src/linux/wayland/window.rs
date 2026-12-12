@@ -4,7 +4,7 @@ use std::{
     ops::Range,
     ptr::NonNull,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
     time::Instant,
 };
 
@@ -20,6 +20,7 @@ use wayland_client::{
     protocol::{wl_callback, wl_output, wl_seat, wl_surface},
 };
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1;
+use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_surface_v1;
 use wayland_protocols::wp::viewporter::client::wp_viewport;
 use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
 use wayland_protocols::xdg::shell::client::xdg_popup;
@@ -152,6 +153,7 @@ pub enum WaylandSurfaceState {
     Xdg(WaylandXdgSurfaceState),
     LayerShell(WaylandLayerSurfaceState),
     Popup(WaylandPopupSurfaceState),
+    SessionLock(ext_session_lock_surface_v1::ExtSessionLockSurfaceV1),
 }
 
 impl WaylandSurfaceState {
@@ -207,6 +209,28 @@ impl WaylandSurfaceState {
                     params.window_bounds.get_bounds().size,
                 ),
             ));
+        }
+
+        if params.kind == WindowKind::SessionLock {
+            let Some(manager) = globals.session_lock_manager.as_ref() else {
+                return Err(anyhow::anyhow!("the compositor has no ext-session-lock-v1"));
+            };
+            let Some(output) = target_output.as_ref() else {
+                return Err(anyhow::anyhow!("a lock surface needs the display it covers"));
+            };
+            let mut session = globals.session_lock.borrow_mut();
+            let session = session.get_or_insert_with(|| {
+                let locked = Arc::new(AtomicBool::new(false));
+                super::client::SessionLock {
+                    lock: manager.lock(&globals.qh, locked.clone()),
+                    locked,
+                    surfaces: 0,
+                }
+            });
+            session.surfaces += 1;
+            let lock_surface =
+                session.lock.get_lock_surface(surface, output, &globals.qh, surface.id());
+            return Ok(WaylandSurfaceState::SessionLock(lock_surface));
         }
 
         if let WindowKind::AnchoredPopup(options) = &params.kind {
@@ -425,6 +449,7 @@ impl WaylandSurfaceState {
             WaylandSurfaceState::LayerShell(WaylandLayerSurfaceState { layer_surface, .. }) => {
                 layer_surface.ack_configure(serial);
             }
+            WaylandSurfaceState::SessionLock(lock_surface) => lock_surface.ack_configure(serial),
             WaylandSurfaceState::Popup(WaylandPopupSurfaceState { xdg_surface, .. }) => {
                 xdg_surface.ack_configure(serial);
             }
@@ -455,7 +480,7 @@ impl WaylandSurfaceState {
             WaylandSurfaceState::Popup(WaylandPopupSurfaceState { xdg_surface, .. }) => {
                 Some(xdg_surface)
             }
-            WaylandSurfaceState::LayerShell(_) => None,
+            WaylandSurfaceState::LayerShell(_) | WaylandSurfaceState::SessionLock(_) => None,
         }
     }
 
@@ -475,7 +500,7 @@ impl WaylandSurfaceState {
                 xdg_surface.set_window_geometry(x, y, width, height);
             }
             // The layer-shell requested size is independent of the configured drawable size.
-            WaylandSurfaceState::LayerShell(_) => {}
+            WaylandSurfaceState::LayerShell(_) | WaylandSurfaceState::SessionLock(_) => {}
             WaylandSurfaceState::Popup(WaylandPopupSurfaceState { xdg_surface, .. }) => {
                 xdg_surface.set_window_geometry(x, y, width, height);
             }
@@ -571,6 +596,7 @@ impl WaylandSurfaceState {
             WaylandSurfaceState::LayerShell(WaylandLayerSurfaceState { layer_surface, .. }) => {
                 layer_surface.destroy();
             }
+            WaylandSurfaceState::SessionLock(lock_surface) => lock_surface.destroy(),
             WaylandSurfaceState::Popup(WaylandPopupSurfaceState {
                 xdg_surface,
                 xdg_popup,
@@ -820,6 +846,22 @@ impl Drop for WaylandWindow {
         // decorations are gone. layer_surface has no dependencies.
         state.surface_state.destroy();
 
+        // The last lock surface gone: unlock, or just drop the lock if it never took hold.
+        if matches!(state.surface_state, WaylandSurfaceState::SessionLock(_)) {
+            let mut session = state.globals.session_lock.borrow_mut();
+            if let Some(lock) = session.as_mut() {
+                lock.surfaces -= 1;
+                if lock.surfaces == 0 {
+                    let lock = session.take().unwrap();
+                    if lock.locked.load(std::sync::atomic::Ordering::SeqCst) {
+                        lock.lock.unlock_and_destroy();
+                    } else {
+                        lock.lock.destroy();
+                    }
+                }
+            }
+        }
+
         // Viewport must be destroyed before the wl_surface.
         // See https://wayland.app/protocols/viewporter#wp_viewport
         if let Some(viewport) = &state.viewport {
@@ -864,6 +906,7 @@ impl WaylandWindow {
         target_output: Option<wl_output::WlOutput>,
     ) -> anyhow::Result<(Self, ObjectId)> {
         let surface = globals.compositor.create_surface(&globals.qh, ());
+        let lock_surface = params.kind == WindowKind::SessionLock;
         let surface_state = WaylandSurfaceState::new(
             &surface,
             &globals,
@@ -902,8 +945,12 @@ impl WaylandWindow {
             frame_ping,
         });
 
-        // Kick things off
-        surface.commit();
+        // Kick things off. A lock surface must not commit before its first ack_configure
+        // (ext_session_lock_surface_v1 error commit_before_first_ack);
+        // the compositor configures it unprompted.
+        if !lock_surface {
+            surface.commit();
+        }
 
         Ok((this, surface.id()))
     }
@@ -1364,6 +1411,22 @@ impl WaylandWindowStatePtr {
                 false
             }
             _ => false,
+        }
+    }
+
+    pub fn handle_lock_surface_event(&self, event: ext_session_lock_surface_v1::Event) {
+        if let ext_session_lock_surface_v1::Event::Configure { serial, width, height } = event {
+            let mut state = self.state.borrow_mut();
+            state.in_progress_configure = Some(InProgressConfigure {
+                size: Some(size(px(width as f32), px(height as f32))),
+                fullscreen: true,
+                maximized: false,
+                resizing: false,
+                visibility: WindowVisibility::Visible,
+                tiling: Tiling::default(),
+            });
+            drop(state);
+            self.handle_xdg_surface_event(xdg_surface::Event::Configure { serial });
         }
     }
 

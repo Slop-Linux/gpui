@@ -3007,6 +3007,12 @@ pub enum WindowKind {
     #[cfg(all(target_os = "linux", feature = "wayland"))]
     LayerShell(layer_shell::LayerShellOptions),
 
+    /// A lock surface (ext-session-lock-v1) covering the display given by `display_id`. The
+    /// first one locks the session; when the last one closes the session unlocks. If the client
+    /// dies first, the session stays locked.
+    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    SessionLock,
+
     /// A window that appears on top of its parent window and blocks interaction with it
     /// until the modal window is closed
     Dialog,
