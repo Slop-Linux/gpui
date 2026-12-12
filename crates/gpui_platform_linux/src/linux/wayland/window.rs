@@ -112,6 +112,8 @@ pub struct WaylandWindowState {
     appearance: WindowAppearance,
     kde_blur: Option<org_kde_kwin_blur::OrgKdeKwinBlur>,
     background_effects: Option<ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1>,
+    /// Window-chosen blur areas; replaces the whole-window blur of `Blurred` when set.
+    blur_regions: Option<Vec<(Bounds<Pixels>, Corners<Pixels>)>>,
     viewport: Option<wp_viewport::WpViewport>,
     outputs: FxHashMap<ObjectId, Output>,
     display: Option<(ObjectId, Output)>,
@@ -658,6 +660,7 @@ impl WaylandWindowState {
             app_id: options.app_id,
             kde_blur: None,
             background_effects: None,
+            blur_regions: None,
             viewport,
             globals,
             outputs: FxHashMap::default(),
@@ -1988,6 +1991,16 @@ impl PlatformWindow for WaylandWindow {
         self.0.request_redraw();
     }
 
+    fn set_blur_regions(&self, regions: Vec<(Bounds<Pixels>, Corners<Pixels>)>) {
+        let mut state = self.borrow_mut();
+        if state.blur_regions.as_ref() == Some(&regions) {
+            return;
+        }
+        state.blur_regions = Some(regions);
+        update_window(state);
+        self.0.request_redraw();
+    }
+
     fn background_appearance(&self) -> WindowBackgroundAppearance {
         self.borrow().background_appearance
     }
@@ -2480,7 +2493,24 @@ fn update_window(mut state: RefMut<WaylandWindowState>) {
     // since KDE Plasma 6.7.
     // https://invent.kde.org/plasma/kwin/-/commit/7f9e0aa1cd2c2ab4fea1097800893b6f780089eb
     if let Some(ref background_effects_manager) = state.globals.background_effects_manager {
-        if state.background_appearance == WindowBackgroundAppearance::Blurred {
+        if let Some(regions) = state.blur_regions.clone() {
+            if state.background_effects.is_none() {
+                state.background_effects = Some(background_effects_manager.get_background_effect(
+                    &state.surface,
+                    &state.globals.qh,
+                    (),
+                ));
+            }
+            for (bounds, radii) in regions {
+                let area = bounds.map(|v| v.to_i32());
+                add_rounded_rect(area, radii, |x, y, width, height| region.add(x, y, width, height));
+            }
+            state
+                .background_effects
+                .as_ref()
+                .unwrap()
+                .set_blur_region(Some(&region));
+        } else if state.background_appearance == WindowBackgroundAppearance::Blurred {
             if state.background_effects.is_none() {
                 log::debug!("Using ext-background-effect protocol");
                 let background_effects = background_effects_manager.get_background_effect(

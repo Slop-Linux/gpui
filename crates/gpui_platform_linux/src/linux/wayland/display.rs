@@ -30,6 +30,10 @@ impl PlatformDisplay for WaylandDisplay {
         DisplayId::new(self.id.protocol_id() as u64)
     }
 
+    fn name(&self) -> Option<String> {
+        self.name.clone()
+    }
+
     fn uuid(&self) -> anyhow::Result<Uuid> {
         let name = self
             .name

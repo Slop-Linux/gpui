@@ -3801,6 +3801,11 @@ impl Window {
             .set_background_appearance(background_appearance);
     }
 
+    /// Blur behind these rounded areas of the window instead of behind the whole window.
+    pub fn set_blur_regions(&self, regions: Vec<(Bounds<Pixels>, Corners<Pixels>)>) {
+        self.platform_window.set_blur_regions(regions);
+    }
+
     /// Mark the window as dirty at the platform level.
     pub fn set_window_edited(&mut self, edited: bool) {
         self.platform_window.set_edited(edited);

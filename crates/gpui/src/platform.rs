@@ -631,6 +631,11 @@ pub trait PlatformDisplay: Debug {
     /// across system restarts.
     fn uuid(&self) -> Result<Uuid>;
 
+    /// Connector name of the display (for example "eDP-1"), when the platform reports one.
+    fn name(&self) -> Option<String> {
+        None
+    }
+
     /// Get the bounds for this display
     fn bounds(&self) -> Bounds<Pixels>;
 
@@ -1253,6 +1258,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn background_appearance(&self) -> WindowBackgroundAppearance;
     fn set_title(&mut self, title: &str);
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance);
+    /// Ask the compositor to blur behind these rounded areas (window coordinates). Platforms
+    /// without a background-effect protocol ignore it.
+    fn set_blur_regions(&self, _regions: Vec<(Bounds<Pixels>, Corners<Pixels>)>) {}
     fn minimize(&self);
     fn zoom(&self);
     fn toggle_fullscreen(&self);
